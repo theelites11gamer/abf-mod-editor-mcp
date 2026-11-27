@@ -312,10 +312,20 @@ def _set_field(raw, field, value):
     return raw.rstrip(",") + f",{field}={value},"
 
 
+# A reference pin's literal is the path of an object or a class. A hard reference holds the object itself, so its pin
+# keeps the literal in DefaultObject. A soft reference holds only the path, as text in DefaultValue, and an object on a
+# soft pin is a compile error ("NewDefaultObject '<path>' specified on object pin '<pin>'").
+HARD_REFERENCE = ("object", "class", "interface")
+SOFT_REFERENCE = ("softobject", "softclass", "asset", "assetclass")     # the last two are older engines' names for the first two
+DEFAULT_FIELDS = ("DefaultValue", "DefaultObject", "DefaultTextValue")  # where a pin keeps a literal: one of these per pin
+
+
 def _default_fields(pin_type, value):
     """(field, text) for a literal on a pin of this category."""
-    if pin_type in ("object", "class", "softobject", "softclass", "interface", "asset", "assetclass"):
+    if pin_type in HARD_REFERENCE:
         return "DefaultObject", json.dumps(str(value))
+    if pin_type in SOFT_REFERENCE:
+        return "DefaultValue", json.dumps(str(value), ensure_ascii=False)
     if pin_type == "text":
         key = hashlib.sha1(str(value).encode("utf-8")).hexdigest()[:32].upper()
         return "DefaultTextValue", 'NSLOCTEXT("[ABFMCP]", "' + key + '", ' + json.dumps(str(value), ensure_ascii=False) + ")"
@@ -553,7 +563,7 @@ def assemble(nodes, links, templates, prefix, existing=None):
             raw = re.sub(r"PinId=[0-9A-Fa-f]+", "PinId=" + pin["id"], pin["raw"], count=1)
             raw = _set_field(raw, "LinkedTo", linked_to(pin))
             if pin["default"]:
-                for field in ("DefaultValue", "DefaultObject", "DefaultTextValue"):
+                for field in DEFAULT_FIELDS:        # whatever the template's pin held, in any of the three, goes
                     raw = _set_field(raw, field, None)
                 raw = _set_field(raw, pin["default"][0], pin["default"][1])
             lines.append(f"CustomProperties Pin ({raw})")

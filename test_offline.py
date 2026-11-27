@@ -627,6 +627,144 @@ class Builder(unittest.TestCase):
         self.assertIsNone(graphbuild.dropped_event_hint(text, dict(gone, nodes_found=0, missing_nodes=["T1_0", "T1_1"], landed_in={})))
 
 
+def reference_pin(name, cat, cls="/Script/CoreUObject.Object", held=""):
+    """A reference pin as the editor exports one: its category and the class it takes. held: the default fields it carries."""
+    return (f'PinId=00000000000000000000000000000000,PinName="{name}",PinType.PinCategory="{cat}",PinType.PinSubCategory="",'
+            f"PinType.PinSubCategoryObject=\"/Script/CoreUObject.Class'{cls}'\",PinType.PinSubCategoryMemberReference=(),"
+            "PinType.PinValueType=(),PinType.ContainerType=None,PinType.bIsReference=False,PinType.bIsConst=False,"
+            f"PinType.bIsWeakPointer=False,PinType.bIsUObjectWrapper=False,PinType.bSerializeAsSinglePrecisionFloat=False,{held}"
+            "PersistentGuid=00000000000000000000000000000000,bHidden=False,bNotConnectable=False,bDefaultValueIsReadOnly=False,"
+            "bDefaultValueIsIgnored=False,bAdvancedView=False,bOrphanedPin=False,")
+
+
+def pins_by_name(text):
+    """{pin name: the text inside its `CustomProperties Pin (...)`} for clipboard text that holds one node."""
+    return {re.search(r'PinName="([^"]*)"', p).group(1): p for p in re.findall(r"^CustomProperties Pin \((.*)\)$", text, re.M)}
+
+
+def defaults_held(pin_text):
+    """Which of the three fields that can hold a pin's literal this pin's text has."""
+    return [f for f in graphbuild.DEFAULT_FIELDS if re.search(r"(?:^|,)" + f + "=", pin_text)]
+
+
+TEXTURE = "/Engine/EngineResources/DefaultTexture.DefaultTexture"
+OTHER_TEXTURE = "/Engine/EngineResources/Black.Black"
+PAWN = "/Script/Engine.Pawn"
+REFERENCES = {"class": "K2Node_CallFunction", "props": ['FunctionReference=(MemberName="TakeReferences")'], "error": None,
+              "pins": [full_pin("execute"), full_pin("then", out=True),
+                       reference_pin("SoftObject", "softobject", "/Script/Engine.Texture2D"),
+                       reference_pin("SoftClass", "softclass", "/Script/Engine.Actor"),
+                       reference_pin("Object", "object", "/Script/Engine.Texture2D"),
+                       reference_pin("Class", "class", "/Script/Engine.Actor"),
+                       reference_pin("Interface", "interface", "/Script/CoreUObject.Interface")]}
+TAKE = {"id": "n", "owner": "/Script/Engine.KismetSystemLibrary", "function": "TakeReferences"}
+
+
+class ReferenceLiterals(unittest.TestCase):
+    """A literal on a reference pin is the path of an object or a class. A hard reference holds the object itself
+    (DefaultObject). A soft reference holds only the path, as text (DefaultValue): the compiler refuses an object on a soft
+    pin with "NewDefaultObject '<path>' specified on object pin '<pin>'"."""
+
+    def pins(self, args, template=REFERENCES):
+        r = graphbuild.assemble([dict(TAKE, args=args)], [], {"n": template}, "T1")
+        self.assertEqual(r["problems"], [])
+        self.assertEqual(graphbuild.lint(r["text"])["errors"], [])
+        return pins_by_name(r["text"])
+
+    def test_a_soft_reference_keeps_its_path_as_text(self):
+        pins = self.pins({"SoftObject": TEXTURE, "SoftClass": PAWN})
+        self.assertIn(f',DefaultValue="{TEXTURE}",', pins["SoftObject"])
+        self.assertIn(f',DefaultValue="{PAWN}",', pins["SoftClass"])
+        for name in ("SoftObject", "SoftClass"):
+            self.assertEqual(defaults_held(pins[name]), ["DefaultValue"], name)
+
+    def test_a_hard_reference_keeps_the_object(self):
+        pins = self.pins({"Object": TEXTURE, "Class": PAWN, "Interface": PAWN})
+        self.assertIn(f',DefaultObject="{TEXTURE}",', pins["Object"])
+        self.assertIn(f',DefaultObject="{PAWN}",', pins["Class"])
+        self.assertIn(f',DefaultObject="{PAWN}",', pins["Interface"])
+        for name in ("Object", "Class", "Interface"):
+            self.assertEqual(defaults_held(pins[name]), ["DefaultObject"], name)
+
+    def test_the_field_follows_the_pin_category(self):
+        for cat in ("softobject", "softclass", "asset", "assetclass"):      # the last two: what older engines call the first two
+            self.assertEqual(graphbuild._default_fields(cat, PAWN), ("DefaultValue", f'"{PAWN}"'), cat)
+        for cat in ("object", "class", "interface"):
+            self.assertEqual(graphbuild._default_fields(cat, PAWN), ("DefaultObject", f'"{PAWN}"'), cat)
+
+    def test_soft_and_hard_pins_of_one_node(self):
+        pins = self.pins({"SoftObject": TEXTURE, "SoftClass": PAWN, "Object": TEXTURE, "Class": PAWN})
+        self.assertEqual({name: defaults_held(text) for name, text in pins.items()},
+                         {"execute": [], "then": [], "SoftObject": ["DefaultValue"], "SoftClass": ["DefaultValue"],
+                          "Object": ["DefaultObject"], "Class": ["DefaultObject"], "Interface": []})
+
+    def test_an_object_left_on_a_soft_pin_goes(self):
+        # A soft pin whose text already holds an object (what versions up to 2.7.0 wrote) and a default of its own,
+        # and a hard pin holding text: after the literal is set, each pin holds it in one field and nowhere else.
+        stale = 'DefaultValue="/Engine/Was.Was",DefaultObject="/Engine/Was.Was",AutogeneratedDefaultValue="/Engine/Auto.Auto",'
+        tpl = dict(REFERENCES, pins=[reference_pin("SoftObject", "softobject", "/Script/Engine.Texture2D", stale),
+                                    reference_pin("Class", "class", "/Script/Engine.Actor", 'DefaultValue="/Engine/Was.Was",')])
+        pins = self.pins({"SoftObject": TEXTURE, "Class": PAWN}, tpl)
+        self.assertEqual(defaults_held(pins["SoftObject"]), ["DefaultValue"])
+        self.assertIn(f',DefaultValue="{TEXTURE}",', pins["SoftObject"])
+        self.assertEqual(defaults_held(pins["Class"]), ["DefaultObject"])
+        self.assertIn(f',DefaultObject="{PAWN}",', pins["Class"])
+        self.assertNotIn("/Engine/Was.Was", pins["SoftObject"] + pins["Class"])
+        # What the editor's Reset to Default goes back to is another field, and it stays.
+        self.assertIn(',AutogeneratedDefaultValue="/Engine/Auto.Auto",', pins["SoftObject"])
+
+    def test_a_pin_given_no_literal_keeps_what_it_had(self):
+        # As the editor exports a soft class parameter that has a default: the path as text, twice.
+        own = 'DefaultValue="/Script/UMG.UserWidget",AutogeneratedDefaultValue="/Script/UMG.UserWidget",'
+        tpl = dict(REFERENCES, pins=[reference_pin("SoftClass", "softclass", "/Script/UMG.UserWidget", own),
+                                    reference_pin("SoftObject", "softobject", "/Script/Engine.Texture2D")])
+        pins = self.pins({"SoftObject": TEXTURE}, tpl)
+        self.assertIn("," + own, pins["SoftClass"])
+        self.assertEqual(defaults_held(pins["SoftClass"]), ["DefaultValue"])
+
+    def test_an_array_of_soft_references(self):
+        tpl = {"class": "K2Node_MakeArray", "props": ["NumInputs=2"], "error": None,
+               "pins": [full_pin("Array", "wildcard", out=True), full_pin("[0]", "wildcard"), full_pin("[1]", "wildcard")]}
+        n = {"id": "a", "type": "make_array", "count": 2, "element": {"cat": "softobject", "obj": "/Script/Engine.Texture2D"},
+             "args": {"[0]": TEXTURE, "[1]": OTHER_TEXTURE}}
+        r = graphbuild.assemble([n], [], {"a": tpl}, "T1")
+        self.assertEqual(r["problems"], [])
+        pins = pins_by_name(r["text"])
+        for name, path in (("[0]", TEXTURE), ("[1]", OTHER_TEXTURE)):
+            self.assertIn('PinType.PinCategory="softobject",', pins[name])
+            self.assertIn("PinType.PinSubCategoryObject=\"/Script/CoreUObject.Class'/Script/Engine.Texture2D'\",", pins[name])
+            self.assertIn(f',DefaultValue="{path}",', pins[name])
+            self.assertEqual(defaults_held(pins[name]), ["DefaultValue"], name)
+        self.assertEqual(defaults_held(pins["Array"]), [])
+
+    def test_the_literal_reads_back_from_the_built_text(self):
+        # A pin's default is read from DefaultValue, so discover_pins and inspect_blueprint show a soft pin's literal.
+        text = graphbuild.assemble([dict(TAKE, args={"SoftObject": TEXTURE, "SoftClass": PAWN})], [], {"n": REFERENCES}, "T1")["text"]
+        got = {p["name"]: p.get("default") for p in bpscan.parse_t3d(text)["nodes"][0]["pins"]}
+        self.assertEqual((got["SoftObject"], got["SoftClass"]), (TEXTURE, PAWN))
+
+    def test_the_build_graph_tool_writes_it_that_way(self):
+        import server
+        saved = (server.templates_for, server.blocked_calls)
+        server.templates_for = lambda nodes, *a: ({n["id"]: REFERENCES for n in nodes}, 0)
+        server.blocked_calls = lambda text: []
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "built.t3d"
+                reply, is_error = server.t_build_graph({"out_file": str(out), "prefix": "T1", "nodes": [
+                    dict(TAKE, args={"SoftObject": TEXTURE, "SoftClass": PAWN, "Class": PAWN})]})
+                self.assertFalse(is_error, reply)
+                pins = pins_by_name(out.read_text(encoding="utf-8"))
+        finally:
+            server.templates_for, server.blocked_calls = saved
+        self.assertTrue(json.loads(reply)["ok"])
+        self.assertIn(f',DefaultValue="{TEXTURE}",', pins["SoftObject"])
+        self.assertIn(f',DefaultValue="{PAWN}",', pins["SoftClass"])
+        self.assertIn(f',DefaultObject="{PAWN}",', pins["Class"])
+        self.assertEqual([defaults_held(pins[name]) for name in ("SoftObject", "SoftClass", "Class")],
+                         [["DefaultValue"], ["DefaultValue"], ["DefaultObject"]])
+
+
 class CompilerLog(unittest.TestCase):
     LINES = [
         r"[2026.11.07-02.30.16:430][668]LogBlueprint: Warning: [AssetLog] C:\Mods\X\Content\Blueprints\BP_Door.uasset: [Compiler] The structure cannot be broken",
