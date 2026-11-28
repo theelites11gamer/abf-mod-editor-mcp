@@ -37,7 +37,7 @@ import graphbuild  # noqa: E402
 import paths     # noqa: E402
 
 SERVER_NAME = "abiotic-mod-editor"
-SERVER_VERSION = "2.7.1"
+SERVER_VERSION = "2.7.2"
 
 EDITOR_ROOT = paths.find_editor_root()          # None when no Mod Editor install was found
 EDITOR_EXE = paths.editor_exe(EDITOR_ROOT)
@@ -836,6 +836,35 @@ def _abf(args):
         except Exception as ex:
             info["error"] = str(ex)[:200]
         out["events"][e["id"]] = info
+    return out
+'''
+
+# The editor looks a path in pasted text up only among loaded objects, and a paste loads nothing (see graphbuild), so the
+# paths a probe or a paste names are loaded first. A level is never loaded this way: slow, and never what a pin needs.
+PY_PRELOAD = r'''
+def _abf(args):
+    import time
+    start = time.time()
+    registry = unreal.AssetRegistryHelpers.get_asset_registry()
+    out = {"loaded": [], "already": 0, "missing": [], "skipped": []}
+    for path in args["paths"]:
+        if unreal.find_object(None, path) is not None:
+            out["already"] += 1
+            continue
+        if any(str(d.asset_class_path.asset_name) == "World" for d in registry.get_assets_by_package_name(path.split(".", 1)[0])):
+            out["skipped"].append(path)
+            continue
+        first = (lambda p: unreal.load_class(None, p)) if path.endswith("_C") else (lambda p: unreal.load_asset(p))
+        obj = None
+        for load in (first, lambda p: unreal.load_object(None, p)):
+            try:
+                obj = load(path)
+            except Exception:
+                obj = None
+            if obj is not None:
+                break
+        (out["loaded"] if obj is not None else out["missing"]).append(path)
+    out["seconds"] = round(time.time() - start, 2)
     return out
 '''
 
@@ -2076,10 +2105,12 @@ NOTHING_ARRIVED = ("None of the nodes arrived, even with the Event Graph brought
                    "showing (a data-only Blueprint needs 'Open Full Blueprint Editor' first), then pass x/y on empty graph.")
 
 
-def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, end_comment=True, compile_it=False, save=True, graph=None):
+def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, end_comment=True, compile_it=False, save=True, graph=None,
+                  literals=None):
     """Paste clipboard text, then read the Blueprint back and report what actually arrived. (report, is_error)
     graph: the graph the paste is meant for. clear only empties that graph (the Event Graph when none is named), and
-    refuses when another one is showing; a paste with a graph named is an error when it lands elsewhere."""
+    refuses when another one is showing; a paste with a graph named is an error when it lands elsewhere.
+    literals (graphbuild.assemble's): each has to be on its pin afterwards, or the paste isn't ok."""
     if end_comment:
         text, _ = graphbuild.ensure_end_comment(text)
     check = graphbuild.lint(text)
@@ -2114,18 +2145,18 @@ def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, 
         report.update(ok=None, pasted=True, verified=False, note="Pasted but not checked: pass asset_path so the result can be read back.")
         return report, False
 
-    def attempt(body, wait):
+    def attempt(body, wait, lits=None):
         """Paste and read back. If nothing arrived the graph wasn't showing, so bring it forward once and try again."""
         titles = window_titles()
         paste_into(win, body, *spot(), settle=wait)
         dialogs = new_dialogs(titles)
         if dialogs:
             return {"nodes_found": 0, "ok": False, "dialogs": dialogs}
-        result = graphbuild.verify(body, export_mod_t3d(asset))
+        result = graphbuild.verify(body, export_mod_t3d(asset), lits)
         if not result["nodes_found"] and not xy:
             show_event_graph(win, widget)
             paste_into(win, body, *spot(), settle=wait)
-            result = graphbuild.verify(body, export_mod_t3d(asset))
+            result = graphbuild.verify(body, export_mod_t3d(asset), lits)
             result["brought_graph_forward"] = True
         return result
 
@@ -2166,7 +2197,7 @@ def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, 
             # The deleted custom events' functions stay in the compiled class until a compile, and a pasted custom event
             # whose name is taken gets renamed. Compile the emptied graph first; errors are expected and nothing is saved.
             report["compile_after_clear"] = compile_blueprint(asset, save=False)
-    result = attempt(text, settle)
+    result = attempt(text, settle, literals)
     report.update(result, pasted=True, chars=len(text))
     if result.get("dialogs"):
         report.update(verified=False, hint=DIALOG_OPEN)
@@ -2184,6 +2215,7 @@ def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, 
     is_error = not result["ok"]
     elsewhere = sorted(str(g) for g in result["landed_in"] if g != graph) if graph and not clear else []
     dropped, renamed = graphbuild.dropped_event_hint(text, result), graphbuild.renamed_event_hint(result)
+    lost = graphbuild.missing_literal_hint(result)
     if not result["nodes_found"]:
         report["hint"] = NOTHING_ARRIVED
     elif dropped:
@@ -2195,6 +2227,8 @@ def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, 
         is_error = True
     elif renamed:
         report["hint"] = renamed
+    elif lost:
+        report["hint"] = lost
     if compile_it and result["ok"] and not elsewhere:
         c = compile_blueprint(asset, save)
         report["compile"] = c
@@ -2204,9 +2238,9 @@ def paste_checked(text, asset=None, win=None, xy=None, clear=False, settle=3.0, 
     return report, is_error
 
 
-def merge_checked(text, asset, graph, settle=3.0, compile_it=False, save=True):
+def merge_checked(text, asset, graph, settle=3.0, compile_it=False, save=True, literals=None):
     """Clear one graph of a Blueprint and paste text that holds its existing nodes plus new ones. Nothing is deleted
-    until a marker paste proves that graph has focus. (report, is_error)"""
+    until a marker paste proves that graph has focus. literals: the new nodes' (see paste_checked). (report, is_error)"""
     text, _ = graphbuild.ensure_end_comment(text)
     check = graphbuild.lint(text)
     report = {"graph": graph, "lint_warnings": check["warnings"]}
@@ -2217,7 +2251,7 @@ def merge_checked(text, asset, graph, settle=3.0, compile_it=False, save=True):
     widget = info["widget"]
     report.update(window=win["title"])
 
-    def land(body, wait):
+    def land(body, wait, lits=None):
         titles = window_titles()
         px, py, how = empty_graph_point(win, widget)
         report["at"], report["spot"] = [px, py], how
@@ -2225,7 +2259,7 @@ def merge_checked(text, asset, graph, settle=3.0, compile_it=False, save=True):
         dialogs = new_dialogs(titles)
         if dialogs:
             return {"nodes_found": 0, "landed_in": {}, "dialogs": dialogs, "ok": False}
-        return graphbuild.verify(body, export_mod_t3d(asset))
+        return graphbuild.verify(body, export_mod_t3d(asset), lits)
 
     on_disk = asset_file_info(asset)                # before the marker, which is itself an unsaved change
     marker = land(graphbuild.comment_block(), 1.0)
@@ -2257,7 +2291,7 @@ def merge_checked(text, asset, graph, settle=3.0, compile_it=False, save=True):
         # event whose name is taken gets renamed. Compile the emptied graph first; its errors are expected and nothing is saved.
         report["compile_after_clear"] = compile_blueprint(asset, save=False)
     count = len(re.findall(r"^\s*Begin Object ", text, re.M))
-    result = land(text, max(settle, 1.0 + 0.02 * count))
+    result = land(text, max(settle, 1.0 + 0.02 * count), literals)
     report.update(result, pasted=True, chars=len(text))
     if result.get("dialogs"):
         report.update(verified=False, hint=DIALOG_OPEN)
@@ -2269,8 +2303,8 @@ def merge_checked(text, asset, graph, settle=3.0, compile_it=False, save=True):
             "around it (joined_links). That graph is right. Leave those pins out next time."]
     is_error = not result["ok"]
     if not result["ok"]:
-        renamed = graphbuild.renamed_event_hint(result)
-        report["hint"] = ((renamed + " " if renamed else "Part of the graph didn't come back. ")
+        why = graphbuild.renamed_event_hint(result) or graphbuild.missing_literal_hint(result)
+        report["hint"] = ((why + " " if why else "Part of the graph didn't come back. ")
                           + "The backup named in the build_graph report holds the old nodes as clipboard "
                           "text: paste_graph with that file, asset_path and clear=true restores them.")
     if compile_it and result["ok"]:
@@ -2289,8 +2323,11 @@ def t_paste_graph(args):
     if "x" in args and "y" in args:
         win = win or (open_asset_window(args["asset_path"])[0] if args.get("asset_path") else wininput.find_window())
         xy = _scaled(win, args)
+    loaded = preload_paths(graphbuild.text_paths(text))       # a path the editor hasn't loaded is dropped by the paste
     report, is_error = paste_checked(text, args.get("asset_path"), win, xy, bool(args.get("clear")), float(args.get("settle_seconds", 3)),
                                      args.get("end_comment", True), bool(args.get("compile")), args.get("save", True), args.get("graph"))
+    if loaded:
+        report["loaded_first"] = loaded
     return json.dumps(report, indent=2), is_error
 
 
@@ -2326,8 +2363,10 @@ def load_templates():
         saved = json.loads(TEMPLATES.read_text(encoding="utf-8"))
         if saved.get("build") == build:
             # Versions before 2.3.3 kept what a wrong parent turned an event into (a custom event with no parameters)
-            # and nodes the editor flagged; neither is worth building from.
-            return {k: v for k, v in saved["nodes"].items() if graphbuild.usable_template(v) and v.get("class") != "K2Node_CustomEvent"}
+            # and nodes the editor flagged, and before 2.7.2 a Spawn Actor or Add Component read while its class wasn't
+            # loaded (no class, the bare node's pins); none is worth building from.
+            return {k: v for k, v in saved["nodes"].items()
+                    if graphbuild.usable_template(v) and v.get("class") != "K2Node_CustomEvent" and not graphbuild.lost_class(v)}
     except (OSError, ValueError, KeyError):
         pass
     return {}
@@ -2386,6 +2425,10 @@ def probe_nodes(nodes, parent_asset=None, parent_class=None):
                        if want == "K2Node_Event" else "the node as specified isn't valid there")
                 found[name] = {"class": tpl["class"], "props": [], "pins": [],
                                "error": f"the editor turned this {want} into a {tpl['class']} when pasted under parent {info['parent']}: {why}."}
+            elif graphbuild.lost_class(tpl):
+                # Its pins are the bare node's, and the class would not reach the paste either. Never kept.
+                found[name] = dict(tpl, error=f"the editor had no class {n.get('class')} when it read this node, so the node came back "
+                                              "without it. Check the path: a Blueprint class is /Game/Folder/BP_Name.BP_Name_C.")
     finally:
         if removable:
             run_json(PY_PROBE_REMOVE, {"asset_path": info["asset"]}, timeout=60, remote_only=True)
@@ -2412,6 +2455,33 @@ def event_check(nodes, parent_asset=None, parent_class=None):
                 f"event {n['function']} belongs to {n['owner']}, and the Blueprint's parent {r.get('parent')} doesn't descend from it, "
                 "so the editor would paste it as a custom event with no parameters. Pass the asset_path or parent_class of a "
                 "Blueprint whose parent has this event.")}
+    return out
+
+
+def preload_paths(paths):
+    """Load the objects at these paths in the editor before a probe or a paste (PY_PRELOAD says why). Returns a summary
+    for the reply: {} with nothing to load, a note when the editor couldn't be asked; 'missing' lists every path the editor
+    has no object at."""
+    unique, seen = [], set()
+    for p in paths:
+        p = graphbuild.load_path(p)
+        if graphbuild.is_object_path(p) and p.lower() not in seen:
+            seen.add(p.lower())
+            unique.append(p)
+    if not unique:
+        return {}
+    try:
+        r = run_json(PY_PRELOAD, {"paths": unique}, timeout=600)
+    except RemoteError as e:
+        return {"asked": len(unique), "note": f"couldn't ask the editor to load them first: {str(e)[:200]}"}
+    r = r if isinstance(r, dict) else {}
+    loaded = list(r.get("loaded") or [])
+    out = {"asked": len(unique), "already_loaded": r.get("already", 0), "loaded": loaded[:20]}
+    if len(loaded) > 20:
+        out["loaded_more"] = len(loaded) - 20
+    for key in ("missing", "skipped", "seconds"):
+        if r.get(key):
+            out[key] = r[key]
     return out
 
 
@@ -2456,6 +2526,7 @@ def t_discover_pins(args):
             graphbuild.describe(n)
     except graphbuild.SpecError as e:
         return str(e), True
+    loaded = preload_paths([p for _, _, p in graphbuild.spec_paths(nodes)])     # a class or type not loaded is lost to the probe
     templates, probed = templates_for(nodes, args.get("asset_path"), args.get("parent_class"))
     out = []
     for n in nodes:
@@ -2467,7 +2538,10 @@ def t_discover_pins(args):
             if t.get("error"):
                 e["error"] = t["error"]
             out.append(e)
-    return json.dumps({"nodes": out, "asked_editor_for": probed}, indent=2), any("pins" not in e for e in out)
+    reply = {"nodes": out, "asked_editor_for": probed}
+    if loaded:
+        reply["loaded_first"] = loaded
+    return json.dumps(reply, indent=2), any("pins" not in e for e in out)
 
 
 def blocked_calls(text):
@@ -2499,14 +2573,20 @@ def t_build_graph(args):
         existing = graphbuild.existing_nodes(bpscan.parse_t3d(export_mod_t3d(asset), keep_body=True), graph) if merge else None
     except graphbuild.SpecError as e:
         return str(e), True
+    # Every object path of the list goes in loaded first: the editor looks a pasted path up only among loaded objects.
+    paths = graphbuild.spec_paths(nodes)
+    loaded = preload_paths([p for _, _, p in paths])
     templates, probed = templates_for(nodes, asset, args.get("parent_class"))
     built = graphbuild.assemble(nodes, links, templates, prefix, existing=existing)
+    problems = built["problems"] + graphbuild.missing_path_problems(paths, built["literals"], loaded.get("missing"))
     report = {"prefix": prefix, "nodes": len(nodes), "links": built["links"], "asked_editor_for": probed,
-              "problems": built["problems"], "warnings": built["warnings"]}
+              "problems": problems, "warnings": built["warnings"]}
+    if loaded:
+        report["loaded_first"] = loaded
     if merge:
         report["merge"] = {"graph": graph, "existing_nodes": len(existing["paste"]), "kept_nodes": [n["name"] for n in existing["kept"]],
                            "renamed": built["renamed"], "links_to_rewire": built["rewire"]}
-    if built["problems"]:
+    if problems:
         report["ok"] = False
         return json.dumps(report, indent=2), True
     out = Path(args.get("out_file") or (HERE / "exports" / "graphs" / f"{prefix}.t3d"))
@@ -2532,10 +2612,12 @@ def t_build_graph(args):
         return json.dumps(report, indent=2), False
     settle = float(args.get("settle_seconds", 3))
     if merge:
-        pasted, is_error = merge_checked(built["text"], asset, graph, settle, bool(args.get("compile")), args.get("save", True))
+        pasted, is_error = merge_checked(built["text"], asset, graph, settle, bool(args.get("compile")), args.get("save", True),
+                                         literals=built["literals"])
     else:
         pasted, is_error = paste_checked(built["text"], asset, clear=bool(args.get("clear")), settle=settle,
-                                         compile_it=bool(args.get("compile")), save=args.get("save", True), graph=graph_named)
+                                         compile_it=bool(args.get("compile")), save=args.get("save", True), graph=graph_named,
+                                         literals=built["literals"])
     report["paste"] = pasted
     report["ok"] = not is_error
     return json.dumps(report, indent=2), is_error
@@ -2596,6 +2678,13 @@ def t_add_variable(args):
     before = bpscan.parse_t3d(export_mod_t3d(asset))["blueprint"].get("variables") or []
     if name in before:
         return json.dumps({"created": False, "note": f"{name} already exists", "variables": before}, indent=2)
+    # The pin's type names its class or struct by path, and a paste drops a path the editor hasn't loaded: the variable
+    # would get no type. So it goes in loaded first, and a path the editor has no object at stops here.
+    loaded = preload_paths([args["obj"]]) if graphbuild.is_object_path(args.get("obj")) else {}
+    if loaded.get("missing"):
+        return json.dumps({"created": False, "loaded_first": loaded,
+                           "error": f"the editor has no object at {args['obj']}: a Blueprint class is /Game/Folder/BP_Name.BP_Name_C, "
+                                    "a struct /Game/Folder/S_Name.S_Name"}, indent=2), True
     pins = graphbuild.pin_type_fields(args.get("cat") or "int", args.get("obj"), bool(args.get("array")))
     node = {"id": "set", "type": "raw", "kind": "K2Node_VariableSet",
             "props": [f'VariableReference=(MemberName="{name}",bSelfContext=True)'],
@@ -3163,6 +3252,8 @@ TOOLS = [
      "Build Blueprint nodes from a list, no T3D writing needed. Every pin name is checked against the pins the editor really allocates, "
      "and a wrong one is an error listing the real names. Returns the file and what the upload filter would block. With paste=true (needs asset_path) "
      "it also pastes and verifies; compile=true compiles a clean paste. Paste custom events and compile before pasting callers.\n"
+     "Every asset or class path the list names is loaded in the editor first (loaded_first), since a paste drops a path the editor "
+     "hasn't loaded; a path it has no object at is a problem, and a literal that still doesn't arrive fails the paste (paste.missing_literals).\n"
      "nodes: [{id, type, x?, y?, args?: {pin: literal default; on an object, class or soft reference pin, the object's or class's path}, "
      "element?: {cat, obj?} for wildcard pins}]. Types and their fields: "
      "call {owner?, function} (no owner = this Blueprint's own); array_call {function}; call_parent {owner, function}; event {owner, function}; "

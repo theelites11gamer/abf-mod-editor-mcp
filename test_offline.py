@@ -745,9 +745,10 @@ class ReferenceLiterals(unittest.TestCase):
 
     def test_the_build_graph_tool_writes_it_that_way(self):
         import server
-        saved = (server.templates_for, server.blocked_calls)
+        saved = (server.templates_for, server.blocked_calls, server.preload_paths)
         server.templates_for = lambda nodes, *a: ({n["id"]: REFERENCES for n in nodes}, 0)
         server.blocked_calls = lambda text: []
+        server.preload_paths = lambda paths: {}          # never the real editor from a test
         try:
             with tempfile.TemporaryDirectory() as d:
                 out = Path(d) / "built.t3d"
@@ -756,13 +757,219 @@ class ReferenceLiterals(unittest.TestCase):
                 self.assertFalse(is_error, reply)
                 pins = pins_by_name(out.read_text(encoding="utf-8"))
         finally:
-            server.templates_for, server.blocked_calls = saved
+            server.templates_for, server.blocked_calls, server.preload_paths = saved
         self.assertTrue(json.loads(reply)["ok"])
         self.assertIn(f',DefaultValue="{TEXTURE}",', pins["SoftObject"])
         self.assertIn(f',DefaultValue="{PAWN}",', pins["SoftClass"])
         self.assertIn(f',DefaultObject="{PAWN}",', pins["Class"])
         self.assertEqual([defaults_held(pins[name]) for name in ("SoftObject", "SoftClass", "Class")],
                          [["DefaultValue"], ["DefaultValue"], ["DefaultObject"]])
+
+
+# ---- 2.7.2: paths are loaded before a probe or a paste, and literals are looked for afterwards ------------------
+
+def output_pin(text):
+    return text.replace("PinName=", 'Direction="EGPD_Output",PinName=', 1)
+
+
+SOUND = "/Game/Audio/Thing_Cue.Thing_Cue"
+ACTOR_BP = "/Game/Blueprints/BP_Thing.BP_Thing_C"
+PLAY = {"class": "K2Node_CallFunction", "props": ['FunctionReference=(MemberName="PlaySound2D")'], "error": None,
+        "pins": [full_pin("execute"), full_pin("then", out=True), reference_pin("Sound", "object", "/Script/Engine.SoundBase"),
+                 full_pin("VolumeMultiplier", "real"), full_pin("Label", "string")]}
+PLAY_NODE = {"id": "p", "owner": "/Script/Engine.GameplayStatics", "function": "PlaySound2D", "args": {"Sound": SOUND, "Label": "hi"}}
+
+
+def spawn_template(held=f'DefaultObject="{ACTOR_BP}",'):
+    """A Spawn Actor template as the probe reads one: its Class pin holds the class, unless the editor didn't have it."""
+    return {"class": "K2Node_SpawnActorFromClass", "props": [], "error": None,
+            "pins": [full_pin("execute"), full_pin("then", out=True), reference_pin("Class", "class", "/Script/Engine.Actor", held),
+                     output_pin(reference_pin("ReturnValue", "object", "/Script/Engine.Actor"))]}
+
+
+class LoadFirst(unittest.TestCase):
+    """The editor looks a path in pasted text up only among the objects it has loaded, and a paste loads nothing: a literal
+    naming an asset nobody has loaded yet is dropped without a message, and a Spawn Actor node loses its class before its
+    pins are even read. So build_graph loads every path first and looks for every literal after the paste."""
+
+    def test_the_paths_a_node_list_names(self):
+        nodes = [{"id": "a", "owner": "/Game/Blueprints/BP_Owner.BP_Owner_C", "function": "Go", "args": {"Sound": SOUND, "Label": "just text", "N": 3}},
+                 {"id": "b", "type": "cast", "target": ACTOR_BP},
+                 {"id": "c", "type": "make_struct", "struct": "/Game/Data/S_Row.S_Row"},
+                 {"id": "d", "type": "spawn_actor", "class": ACTOR_BP},
+                 {"id": "e", "type": "foreach", "element": {"cat": "object", "obj": "/MyMod/Things/BP_Mine.BP_Mine_C"}},
+                 {"id": "f", "type": "custom_event", "name": "Go", "params": [{"name": "Who", "cat": "object", "obj": "/Script/Engine.Actor"}]},
+                 {"id": "g", "type": "raw", "kind": "K2Node_DynamicCast", "props": ["TargetType=/Script/CoreUObject.Class'/Game/Raw/BP_Raw.BP_Raw_C'"]}]
+        self.assertEqual(graphbuild.spec_paths(nodes), [
+            ("a", "owner", "/Game/Blueprints/BP_Owner.BP_Owner_C"), ("a", "args.Sound", SOUND), ("b", "target", ACTOR_BP),
+            ("c", "struct", "/Game/Data/S_Row.S_Row"), ("d", "class", ACTOR_BP), ("e", "element.obj", "/MyMod/Things/BP_Mine.BP_Mine_C"),
+            ("g", "raw", "/Game/Raw/BP_Raw.BP_Raw_C")])
+
+    def test_what_counts_as_a_path_to_load(self):
+        for value in ("/Game/A/B.B", "/MyMod/A/BP_B.BP_B_C", "/Engine/EngineResources/Black.Black", "/Game/A/B.B:Graph.Node_0"):
+            self.assertTrue(graphbuild.is_object_path(value), value)
+        for value in ("/Script/Engine.Pawn", "/Engine/Transient/BP_McpProbe1.BP_McpProbe1", "/Game/A/B", "just text", "/Game", 3, None):
+            self.assertFalse(graphbuild.is_object_path(value), value)
+        self.assertEqual(graphbuild.load_path("/Game/A/B.B:Graph.Node_0"), "/Game/A/B.B")
+
+    def test_the_paths_in_clipboard_text(self):
+        text = "\n".join([
+            "Begin Object Class=/Script/BlueprintGraph.K2Node_CallFunction Name=\"N_0\" "
+            "ExportPath=\"/Script/BlueprintGraph.K2Node_CallFunction'/MyMod/BP_X.BP_X:EventGraph.N_0'\"",
+            "FunctionReference=(MemberParent=\"/Script/Engine.BlueprintGeneratedClass'/Game/BP_Owner.BP_Owner_C'\",MemberName=\"Go\")",
+            "CustomProperties Pin (PinId=1,PinName=\"Sound\",PinType.PinCategory=\"object\","
+            f"PinType.PinSubCategoryObject=\"/Script/CoreUObject.Class'/Script/Engine.SoundBase'\",DefaultObject=\"{SOUND}\",)",
+            "CustomProperties Pin (PinId=2,PinName=\"self\",PinType.PinCategory=\"object\",DefaultObject=\"/Script/Engine.Default__GameplayStatics\",)",
+            f"CustomProperties Pin (PinId=3,PinName=\"Again\",PinType.PinCategory=\"object\",DefaultObject=\"{SOUND.lower()}\",)",
+            "CustomProperties Pin (PinId=4,PinName=\"Probe\",PinType.PinCategory=\"object\",DefaultObject=\"/Engine/Transient/BP_McpProbe1.BP_McpProbe1\",)",
+            "End Object"])
+        self.assertEqual(graphbuild.text_paths(text), ["/MyMod/BP_X.BP_X", "/Game/BP_Owner.BP_Owner_C", SOUND])
+
+    def test_the_literals_assemble_writes(self):
+        r = graphbuild.assemble([dict(PLAY_NODE, args={"Sound": SOUND, "VolumeMultiplier": 0.5, "Label": "hi"}),
+                                 {"id": "s", "type": "spawn_actor", "class": ACTOR_BP}], [], {"p": PLAY, "s": spawn_template()}, "T")
+        self.assertEqual(r["problems"], [])
+        self.assertEqual({(x["node"], x["pin"]): (x["type"], x["field"], x["value"]) for x in r["literals"]},
+                         {("T_0", "Sound"): ("object", "DefaultObject", SOUND), ("T_0", "VolumeMultiplier"): ("real", "DefaultValue", "0.5"),
+                          ("T_0", "Label"): ("string", "DefaultValue", "hi"), ("T_1", "Class"): ("class", "DefaultObject", ACTOR_BP)})
+
+    def test_a_literal_the_paste_dropped_is_reported(self):
+        built = graphbuild.assemble([dict(PLAY_NODE, args={"Sound": SOUND, "VolumeMultiplier": 0.5, "Label": "hi"})], [], {"p": PLAY}, "T")
+        sent, literals = built["text"], built["literals"]
+        # As the editor exports it: the sound it hadn't loaded is gone, and the number is written its own way.
+        export = sent.replace(f',DefaultObject="{SOUND}"', "").replace('DefaultValue="0.5"', 'DefaultValue="0.500000"')
+        r = graphbuild.verify(sent, export, literals)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["missing_literals"], [{"node": "T_0", "pin": "Sound", "sent": SOUND, "now": None}])
+        self.assertIn("T_0.Sound", graphbuild.missing_literal_hint(r))
+        self.assertTrue(graphbuild.verify(sent, export)["ok"])                 # what 2.7.1 said about the same paste
+        # The same object written another way is the same literal; another object, or a text default gone, is not.
+        same = sent.replace(f'DefaultObject="{SOUND}"', f"DefaultObject=\"/Script/Engine.SoundCue'{SOUND.lower()}'\"")
+        self.assertEqual(graphbuild.verify(sent, same, literals)["missing_literals"], [])
+        other = graphbuild.verify(sent, sent.replace(SOUND, "/Game/Audio/Other.Other"), literals)
+        self.assertEqual(other["missing_literals"], [{"node": "T_0", "pin": "Sound", "sent": SOUND, "now": "/Game/Audio/Other.Other"}])
+        no_text = graphbuild.verify(sent, sent.replace(',DefaultValue="hi"', ""), literals)
+        self.assertEqual([x["pin"] for x in no_text["missing_literals"]], ["Label"])
+        self.assertIsNone(graphbuild.missing_literal_hint(graphbuild.verify(sent, sent, literals)))
+
+    def test_a_path_the_editor_has_no_object_at(self):
+        nodes = [dict(PLAY_NODE, args={"Sound": SOUND, "Label": "/Game/Not/A.Path"}), {"id": "s", "type": "spawn_actor", "class": ACTOR_BP}]
+        built = graphbuild.assemble(nodes, [], {"p": PLAY, "s": spawn_template()}, "T")
+        paths = graphbuild.spec_paths(nodes)
+        problems = graphbuild.missing_path_problems(paths, built["literals"], [SOUND, ACTOR_BP, "/Game/Not/A.Path"])
+        self.assertEqual(len(problems), 2, problems)                         # Label is a string pin: a path there is just text
+        self.assertIn(f"args.Sound names {SOUND}", problems[0])
+        self.assertIn(f"class names {ACTOR_BP}", problems[1])
+        self.assertEqual(graphbuild.missing_path_problems(paths, built["literals"], []), [])
+
+    def test_a_spawn_template_without_its_class(self):
+        import server
+        lost = spawn_template(held="")
+        self.assertTrue(graphbuild.lost_class(lost))
+        self.assertFalse(graphbuild.lost_class(spawn_template()))
+        self.assertFalse(graphbuild.lost_class(PLAY))
+        self.assertFalse(graphbuild.lost_class(None))
+        saved = server.TEMPLATES
+        with tempfile.TemporaryDirectory() as d:
+            server.TEMPLATES = Path(d) / "node-templates.json"
+            try:
+                server.TEMPLATES.write_text(json.dumps({"build": server.editor_build(), "nodes": {"good": spawn_template(), "lost": lost, "play": PLAY}}))
+                self.assertEqual(sorted(server.load_templates()), ["good", "play"])     # what 2.7.1 kept is dropped
+            finally:
+                server.TEMPLATES = saved
+
+    def test_the_probe_turns_a_class_less_spawn_into_an_error(self):
+        import server
+        names = ("run_json", "asset_window", "show_event_graph", "window_titles", "new_dialogs", "empty_graph_point", "paste_into", "export_mod_t3d")
+        saved = {k: getattr(server, k) for k in names}
+        pasted = []
+
+        def run_json(body, args=None, **kw):
+            if body is server.PY_PIE_RUNNING:
+                return {"playing": False}
+            if body is server.PY_PROBE_CREATE:
+                return {"asset": "/Engine/Transient/" + args["name"], "parent": "/Script/Engine.Actor", "widget": False}
+            return {"removed": True}
+
+        def export(path):
+            nodes = []
+            for n in bpscan.parse_t3d(pasted[-1], keep_body=True)["nodes"]:
+                body = [b.strip() for b in n["body"] if b.strip()]
+                # as the editor exports a node whose class it didn't have: the Class pin without it
+                nodes.append((n["class_path"], n["name"], [re.sub(r',DefaultObject="[^"]*"', "", b) if 'PinName="Class"' in b else b for b in body]))
+            return blueprint_export({"EventGraph": nodes})
+
+        server.run_json = run_json
+        server.asset_window = lambda title: {"hwnd": 1, "title": title, "rect": [0, 0, 1600, 900]}
+        server.show_event_graph = lambda win, widget=False: None
+        server.window_titles = lambda: set()
+        server.new_dialogs = lambda titles: []
+        server.empty_graph_point = lambda win, widget=False, radius=20: (100, 100, "usual")
+        server.paste_into = lambda win, text, x, y, clear=False, settle=3.0: pasted.append(text)
+        server.export_mod_t3d = export
+        spawn = {"id": "s", "type": "spawn_actor", "class": ACTOR_BP}
+        try:
+            found = server.probe_nodes([spawn])
+        finally:
+            for k, v in saved.items():
+                setattr(server, k, v)
+        self.assertIn(f'DefaultObject="{ACTOR_BP}"', pasted[0])          # the probe sent the class
+        tpl = found[graphbuild.template_key(spawn)]
+        self.assertIn(f"had no class {ACTOR_BP}", tpl["error"])
+        self.assertFalse(graphbuild.usable_template(tpl))                   # so templates_for never keeps it
+
+    def test_the_editor_is_asked_once_per_path(self):
+        import server
+        saved, calls = server.run_json, []
+        server.run_json = lambda body, args=None, **kw: calls.append((body, args)) or {
+            "loaded": [SOUND], "already": 1, "missing": [ACTOR_BP], "skipped": [], "seconds": 0.4}
+        try:
+            r = server.preload_paths([SOUND, SOUND.lower(), "/Script/Engine.Pawn", ACTOR_BP + ":Sub", "/Game/Lvl/L.L", "not a path"])
+            self.assertEqual(server.preload_paths(["/Script/Engine.Pawn", "text"]), {})          # nothing to load: no call
+            def down(*a, **k):
+                raise server.RemoteError("not running")
+            server.run_json = down
+            note = server.preload_paths([SOUND])
+        finally:
+            server.run_json = saved
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], server.PY_PRELOAD)
+        self.assertEqual(calls[0][1], {"paths": [SOUND, ACTOR_BP, "/Game/Lvl/L.L"]})
+        self.assertEqual(r, {"asked": 3, "already_loaded": 1, "loaded": [SOUND], "missing": [ACTOR_BP], "seconds": 0.4})
+        self.assertIn("couldn't ask the editor", note["note"])
+
+    def build(self, args, preload, paste=None):
+        import server
+        saved = (server.templates_for, server.blocked_calls, server.preload_paths, server.paste_checked)
+        asked = []
+        server.templates_for = lambda nodes, *a: ({"p": PLAY}, 0)
+        server.blocked_calls = lambda text: []
+        server.preload_paths = lambda paths: asked.append(list(paths)) or preload
+        server.paste_checked = paste or saved[3]
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "built.t3d"
+                reply, is_error = server.t_build_graph(dict(args, out_file=str(out), prefix="T", nodes=[PLAY_NODE]))
+                return json.loads(reply), is_error, out.exists(), asked
+        finally:
+            server.templates_for, server.blocked_calls, server.preload_paths, server.paste_checked = saved
+
+    def test_build_graph_refuses_a_path_the_editor_has_no_object_at(self):
+        report, is_error, written, asked = self.build({}, {"asked": 1, "missing": [SOUND]})
+        self.assertEqual(asked, [[SOUND]])
+        self.assertTrue(is_error)
+        self.assertFalse(written)
+        self.assertIn(f"args.Sound names {SOUND}", report["problems"][0])
+        self.assertEqual(report["loaded_first"]["missing"], [SOUND])
+
+    def test_build_graph_loads_first_and_hands_the_literals_to_the_paste(self):
+        seen = {}
+        paste = lambda text, asset, **kw: (seen.update(kw, text=text), ({"ok": True}, False))[1]
+        report, is_error, written, asked = self.build({"asset_path": "/M/BP_T", "paste": True}, {"asked": 1, "loaded": [SOUND]}, paste)
+        self.assertFalse(is_error, report)
+        self.assertEqual(report["loaded_first"], {"asked": 1, "loaded": [SOUND]})
+        self.assertEqual([(x["pin"], x["value"]) for x in seen["literals"]], [("Sound", SOUND), ("Label", "hi")])
+        self.assertIn(f'DefaultObject="{SOUND}"', seen["text"])
 
 
 class CompilerLog(unittest.TestCase):
@@ -1385,9 +1592,9 @@ class ClearingGraphs(unittest.TestCase):
         self.file.write_bytes(b"saved state")
         self.graphs = {"EventGraph": [(self.BG + "K2Node_Event", "OLD_0", ['EventReference=(MemberName="ReceiveBeginPlay")', "NodePosX=0", "NodePosY=0"])],
                        "Fn": [(self.BG + "K2Node_FunctionEntry", "FE_0", []), (self.BG + "K2Node_CallFunction", "FC_1", ["NodePosX=300", "NodePosY=0"])]}
-        self.showing, self.cleared, self.stuck, self.rename = "EventGraph", [], False, False
+        self.showing, self.cleared, self.stuck, self.rename, self.unloaded = "EventGraph", [], False, False, set()
         names = ("BACKUPS", "open_asset_window", "window_titles", "empty_graph_point", "paste_into", "clear_showing_graph",
-                 "export_mod_t3d", "compile_blueprint", "editor_memory", "run_json", "show_event_graph")
+                 "export_mod_t3d", "compile_blueprint", "editor_memory", "run_json", "show_event_graph", "preload_paths")
         self.saved = {n: getattr(server, n) for n in names}
         server.BACKUPS = root / "backups"
         server.open_asset_window = lambda path, wait=20.0: ({"hwnd": 1, "title": "BP_T", "rect": [0, 0, 1600, 900]}, {"widget": False, "name": "BP_T"})
@@ -1400,6 +1607,7 @@ class ClearingGraphs(unittest.TestCase):
         server.editor_memory = lambda: {}
         server.run_json = lambda body, args=None, **kw: {"package": "/M/BP_T", "file": str(self.file), "unsaved": True}
         server.show_event_graph = lambda win, widget=False: setattr(self, "showing", "EventGraph")
+        server.preload_paths = lambda paths: {}
 
     def tearDown(self):
         for n, v in self.saved.items():
@@ -1411,6 +1619,8 @@ class ClearingGraphs(unittest.TestCase):
             body = [b.strip() for b in n["body"] if b.strip()]
             if self.rename:
                 body = [re.sub(r'^CustomFunctionName="[^"]*"', 'CustomFunctionName="CustomEvent"', b) for b in body]
+            for path in self.unloaded:          # what the editor does with a path to an object it hasn't loaded
+                body = [b.replace(f',DefaultObject="{path}"', "") for b in body]
             self.graphs[self.showing].append((n["class_path"], n["name"], body))
 
     def clear(self, win):
@@ -1484,6 +1694,37 @@ class ClearingGraphs(unittest.TestCase):
         self.assertEqual(report["renamed_events"], [{"node": "N_0", "sent": "Charge", "now": "CustomEvent"}])
         self.assertIn("renamed 1 custom event", report["hint"])
         self.assertNotIn("compile", report)
+
+    def test_a_literal_the_paste_dropped_fails_it(self):
+        built = graphbuild.assemble([PLAY_NODE], [], {"p": PLAY}, "L")
+        self.unloaded = {SOUND}
+        report, error = self.s.paste_checked(built["text"], "/M/BP_T", compile_it=True, literals=built["literals"])
+        self.assertTrue(error)
+        self.assertEqual(report["missing_literals"], [{"node": "L_0", "pin": "Sound", "sent": SOUND, "now": None}])
+        self.assertIn("didn't arrive", report["hint"])
+        self.assertNotIn("compile", report)
+        self.unloaded = set()
+        built = graphbuild.assemble([PLAY_NODE], [], {"p": PLAY}, "M")
+        report, error = self.s.paste_checked(built["text"], "/M/BP_T", compile_it=True, literals=built["literals"])
+        self.assertFalse(error, report)
+        self.assertEqual(report["missing_literals"], [])
+        self.assertTrue(report["compile"]["ok"])
+
+    def test_paste_graph_loads_the_paths_in_its_text_first(self):
+        asked = []
+        self.s.preload_paths = lambda paths: asked.append(list(paths)) or {"asked": len(paths), "loaded": list(paths)}
+        text = graphbuild.assemble([PLAY_NODE], [], {"p": PLAY}, "Q")["text"]
+        reply, error = self.s.t_paste_graph({"text": text, "asset_path": "/M/BP_T"})
+        self.assertFalse(error, reply)
+        self.assertEqual(asked, [[SOUND]])
+        self.assertEqual(json.loads(reply)["loaded_first"]["loaded"], [SOUND])
+
+    def test_add_variable_stops_at_a_type_the_editor_has_no_object_for(self):
+        self.s.preload_paths = lambda paths: {"asked": len(paths), "missing": list(paths)}
+        reply, error = self.s.t_add_variable({"asset_path": "/M/BP_T", "name": "Who", "cat": "object", "obj": ACTOR_BP})
+        self.assertTrue(error)
+        self.assertIn(f"no object at {ACTOR_BP}", json.loads(reply)["error"])
+        self.assertEqual(self.names("EventGraph"), ["OLD_0"])                  # nothing was pasted
 
 
 class Worlds(unittest.TestCase):

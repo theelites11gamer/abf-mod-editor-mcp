@@ -318,6 +318,124 @@ def _set_field(raw, field, value):
 HARD_REFERENCE = ("object", "class", "interface")
 SOFT_REFERENCE = ("softobject", "softclass", "asset", "assetclass")     # the last two are older engines' names for the first two
 DEFAULT_FIELDS = ("DefaultValue", "DefaultObject", "DefaultTextValue")  # where a pin keeps a literal: one of these per pin
+REFERENCE = HARD_REFERENCE + SOFT_REFERENCE
+
+
+def field_value(raw, field):
+    """The value of one `Field=...` in a pin's text, unquoted; None when the field is absent, empty or None."""
+    m = re.search(r"(?:^|,)" + re.escape(field) + r'=("(?:[^"\\]|\\.)*"|[^,]*)', raw or "")
+    if not m:
+        return None
+    value = m.group(1)
+    if value.startswith('"'):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = value[1:-1]
+    return value if value not in ("", "None") else None
+
+
+def _ref(path):
+    """A reference path as compared: no quotes, no type wrapper (Class'/Game/X.X_C'), any case."""
+    p = str(path).strip().strip('"')
+    if p.count("'") >= 2:
+        p = p.split("'")[1]
+    return p.lower()
+
+
+# ---- object paths: what the editor must have loaded before a probe or a paste ----------------
+# The editor looks a path in pasted text up only among the objects it has loaded, and a paste loads nothing: a literal,
+# a class or a type that names an asset nobody has loaded yet is dropped without a message (a sound, texture or class pin
+# is left empty and the Blueprint still compiles; a Spawn Actor node loses its class before its pins can be read). So
+# every object path a node list names is loaded first. /Script objects are always loaded.
+
+NOT_LOADABLE = ("/script/", "/engine/transient/", "/temp/", "/memory/")
+_OBJECT_PATH = re.compile(r"^/[^/\s\"',()]+(?:/[^/\s\"',()]+)+\.[^\s\"',()]+$")
+# The closing quote is looked at, not taken: in "/Script/CoreUObject.Class'/Game/X.X_C'" it opens the next path.
+_QUOTED_PATH = re.compile(r"""['"](/[^'"\s,()]+)(?=['"])""")
+
+
+def load_path(path):
+    """The object to load for a path: a subobject's (`X.X:Graph.Node`) is the asset that holds it."""
+    return str(path).strip().split(":", 1)[0]
+
+
+def is_object_path(value):
+    """Whether a value names an object a paste needs loaded: /Mount/Folder/Name.Object, and not under /Script."""
+    if not isinstance(value, str):
+        return False
+    path = load_path(value)
+    return bool(_OBJECT_PATH.match(path)) and not path.lower().startswith(NOT_LOADABLE)
+
+
+def text_paths(text):
+    """The object paths quoted in clipboard text (DefaultObject="...", Class'...', MemberParent=...), each once."""
+    seen, out = set(), []
+    for m in _QUOTED_PATH.finditer(text or ""):
+        path = load_path(m.group(1))
+        if is_object_path(path) and path.lower() not in seen:
+            seen.add(path.lower())
+            out.append(path)
+    return out
+
+
+def spec_paths(nodes):
+    """(node id, where, path) for each object path a node list names: the class, struct, type and owner fields, the
+    literals (args) and the paths quoted in a raw node's text."""
+    out = []
+
+    def add(nid, where, value):
+        if is_object_path(value):
+            out.append((nid, where, load_path(value)))
+
+    for n in nodes:
+        nid = n.get("id")
+        for key in ("owner", "target", "struct", "class"):
+            add(nid, key, n.get(key))
+        if isinstance(n.get("element"), dict):
+            add(nid, "element.obj", n["element"].get("obj"))
+        for p in n.get("params") or ():
+            if isinstance(p, dict):
+                add(nid, f"params.{p.get('name')}.obj", p.get("obj"))
+        for pin, value in (n.get("args") or {}).items():
+            add(nid, f"args.{pin}", value)
+        if n.get("type") == "raw":
+            props = n.get("props") or []
+            lines = [props] if isinstance(props, str) else ([f"{k}={v}" for k, v in props.items()] if isinstance(props, dict)
+                                                            else [str(p) for p in props])
+            for path in text_paths("\n".join(lines + [str(p) for p in n.get("pins") or ()])):
+                out.append((nid, "raw", path))
+    return out
+
+
+def missing_path_problems(paths, literals, missing):
+    """A problem for each path the editor had no object at: a class, struct, type or owner the node list names, or a
+    literal on an object, class or soft reference pin. A path-like literal on another pin is just text."""
+    gone = {load_path(m).lower() for m in missing or ()}
+    if not gone:
+        return []
+    references = {(lit["id"], lit["pin"]) for lit in literals or () if lit["type"] in REFERENCE}
+    out = []
+    for nid, where, path in paths:
+        if path.lower() not in gone or where == "raw":
+            continue
+        if where.startswith("args.") and (nid, where[len("args."):]) not in references:
+            continue
+        out.append(f"{nid}: {where} names {path}, and the editor has no object there. An asset is /Game/Folder/Name.Name, "
+                   "a Blueprint class /Game/Folder/BP_Name.BP_Name_C.")
+    return out
+
+
+CLASS_PIN_NODES = ("K2Node_SpawnActorFromClass", "K2Node_AddComponentByClass")
+
+
+def lost_class(template):
+    """Whether a Spawn Actor or Add Component template came back with an empty Class pin: the editor didn't have the
+    class when it read the node, so the pins are the bare node's and the class wouldn't reach a paste either."""
+    if not template or template.get("class") not in CLASS_PIN_NODES:
+        return False
+    pins = [p for p in template.get("pins", ()) if "bOrphanedPin=True" not in p and bpscan.parse_pin(p)["name"] == "Class"]
+    return not any(field_value(p, "DefaultObject") for p in pins)
 
 
 def _default_fields(pin_type, value):
@@ -416,10 +534,10 @@ def assemble(nodes, links, templates, prefix, existing=None):
     existing (from existing_nodes): a graph's current nodes, re-pasted under new names with the links they have, so a
     link may name one of them by its old name.
 
-    Returns {'text', 'names', 'problems', 'warnings', 'links', 'renamed', 'rewire'}. With problems, 'text' is None:
-    nothing should be pasted.
+    Returns {'text', 'names', 'problems', 'warnings', 'links', 'renamed', 'rewire', 'literals'}. With problems, 'text' is
+    None: nothing should be pasted. 'literals' lists each literal written, for verify to look for after the paste.
     """
-    problems, warnings = [], []
+    problems, warnings, literals = [], [], []
     existing = existing or {"paste": [], "kept": []}
     by_id = {}
     for n in nodes:
@@ -447,12 +565,19 @@ def assemble(nodes, links, templates, prefix, existing=None):
             entry, _ = _pin_entry(raw, new_id())
             pinlist.append(entry)
             pins.setdefault(entry["name"], entry)
+        name = f"{prefix}_{i}"
         for key, value in (n.get("args") or {}).items():
             if key not in pins:
                 problems.append(f"{nid}: no pin {key!r} for a default. Pins: {_close_names(key, [e['name'] for e in pinlist])}")
                 continue
             pins[key]["default"] = _default_fields(pins[key]["type"], value)
-        built[nid] = {"name": f"{prefix}_{i}", "tpl": tpl, "pins": pins, "pinlist": pinlist, "spec": n}
+            literals.append({"id": nid, "node": name, "pin": key, "dir": pins[key]["dir"], "type": pins[key]["type"],
+                             "field": pins[key]["default"][0], "value": str(value)})
+        if n.get("type") in ("spawn_actor", "add_component") and "Class" in pins and "Class" not in (n.get("args") or {}):
+            # The class rides on the template's Class pin, where the probe read it, so it is a literal to look for too.
+            literals.append({"id": nid, "node": name, "pin": "Class", "dir": "in", "type": "class", "field": "DefaultObject",
+                             "value": str(n.get("class"))})
+        built[nid] = {"name": name, "tpl": tpl, "pins": pins, "pinlist": pinlist, "spec": n}
 
     # The graph's own nodes: new names (the deleted originals linger until garbage collection, and a pasted node whose
     # name is taken gets renamed), the links among them kept, their links to the nodes that stay reported.
@@ -525,7 +650,8 @@ def assemble(nodes, links, templates, prefix, existing=None):
             warnings.append(f"{n['id']}: a variable with an owner needs a target linked to its self pin. Leave the owner out for this Blueprint's own or inherited variables.")
 
     if problems:
-        return {"text": None, "names": {}, "problems": problems, "warnings": warnings, "links": link_count, "renamed": {}, "rewire": rewire}
+        return {"text": None, "names": {}, "problems": problems, "warnings": warnings, "links": link_count, "renamed": {}, "rewire": rewire,
+                "literals": literals}
 
     def linked_to(pin):
         return "(" + "".join(f"{t} {i}," for t, i in pin["links"]) + ")" if pin["links"] else None
@@ -570,7 +696,7 @@ def assemble(nodes, links, templates, prefix, existing=None):
         lines.append("End Object")
         chunks.append("\n".join(lines))
     return {"text": "\n".join(chunks) + "\n", "names": {n["id"]: built[n["id"]]["name"] for n in nodes},
-            "problems": [], "warnings": warnings, "links": link_count, "renamed": renamed, "rewire": rewire}
+            "problems": [], "warnings": warnings, "links": link_count, "renamed": renamed, "rewire": rewire, "literals": literals}
 
 
 def class_path(short, n):
@@ -659,10 +785,42 @@ def _link_report(links, found):
     return [{"from": f"{a}.{ap}", "to": f"{b}.{bp}"} for a, ap, b, bp in sorted(links) if a in found and b in found]
 
 
-def verify(sent_text, export_text):
-    """Compare what was pasted with what the Blueprint now holds. Only makes sense when the node names are new."""
+def literal_losses(literals, nodes):
+    """The literals (assemble's) not on their pins in parsed nodes (parse_t3d with keep_body=True). A reference literal must
+    still be the same path; any other must just be there, since the editor rewrites some (2.5 comes back as 2.500000)."""
+    by_name = {n["name"]: n for n in nodes}
+    lost = []
+    for lit in literals or ():
+        node = by_name.get(lit["node"])
+        if node is None:
+            continue                                # the whole node is missing, which missing_nodes reports
+        raws = [m.group(1) for m in (PIN_LINE.match(line) for line in node.get("body", ())) if m]
+        mine = [r for r in raws if "bOrphanedPin=True" not in r and bpscan.parse_pin(r)["name"] == lit["pin"]]
+        raw = next((r for r in mine if bpscan.parse_pin(r)["dir"] == lit.get("dir", "in")), mine[0] if mine else None)
+        now = field_value(raw, lit["field"]) if raw else None
+        if now is None or (lit["type"] in REFERENCE and _ref(now) != _ref(lit["value"])):
+            lost.append({"node": lit["node"], "pin": lit["pin"], "sent": lit["value"], "now": now})
+    return lost
+
+
+def missing_literal_hint(result):
+    """What to do about literals that didn't arrive on their pins, or None."""
+    lost = result.get("missing_literals") or ()
+    if not lost:
+        return None
+    names = ", ".join(f"{x['node']}.{x['pin']}" for x in lost[:8]) + (", ..." if len(lost) > 8 else "")
+    return (f"{len(lost)} literal(s) didn't arrive on their pins: {names}. The editor looks a pasted path up only among the objects it "
+            "has loaded and drops it without a message otherwise; build_graph loads the node list's paths first (loaded_first), so "
+            "check the path (an asset is /Game/Folder/Name.Name, a Blueprint class /Game/Folder/BP_Name.BP_Name_C) and that the pin "
+            "takes a literal at all (a by-reference parameter doesn't). The nodes are in the graph without them: set them in the "
+            "editor, or fix the spec and paste again.")
+
+
+def verify(sent_text, export_text, literals=None):
+    """Compare what was pasted with what the Blueprint now holds. Only makes sense when the node names are new.
+    literals (assemble's): each must be on its pin now, or the paste isn't ok (missing_literals)."""
     sent = bpscan.parse_t3d(sent_text)["nodes"]
-    now = bpscan.parse_t3d(export_text)
+    now = bpscan.parse_t3d(export_text, keep_body=bool(literals))
     found = {n["name"]: n for n in now["nodes"]}
     names = [n["name"] for n in sent]
     missing_nodes = [n for n in names if n not in found]
@@ -686,12 +844,13 @@ def verify(sent_text, export_text):
     missing_links = _link_report(((sent_links - replaced) | joined) - kept, found)
     problems = [{"node": n, "error": found[n].get("error"), "orphaned_pins": found[n].get("orphaned_pins")}
                 for n in names if n in found and (found[n].get("error") or found[n].get("orphaned_pins"))]
+    lost = literal_losses(literals, [found[n] for n in names if n in found]) if literals else []
     return {"nodes_sent": len(names), "nodes_found": len(names) - len(missing_nodes), "missing_nodes": missing_nodes,
             "links_sent": len(sent_links), "missing_links": missing_links, "changed_class": changed,
-            "renamed_events": renamed,
+            "renamed_events": renamed, "missing_literals": lost,
             "pure_nodes": pure, "joined_links": _link_report(joined & kept, found),
             "problems": problems, "landed_in": landed,
-            "ok": not (missing_nodes or missing_links or changed or renamed)}
+            "ok": not (missing_nodes or missing_links or changed or renamed or lost)}
 
 
 def renamed_event_hint(result):
