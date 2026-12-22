@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -314,6 +315,12 @@ def main():
     check("run_python", contains="line 2\n3", code="for i in range(3):\n    print('line', i)\nprint(3)")
     check("run_python", expect_error=True, contains="expected test error", code="raise ValueError('expected test error')")
     check("run_python", contains="truncated", code="print('x' * 200000)")
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "mcp test.py"
+        script.write_text("print('args', ARGS)\nif ARGS.get('boom'):\n    raise ValueError('expected test error')\n", encoding="utf-8")
+        check("run_python_file", contains="args {'n': [1, None]}", path=str(script), args={"n": [1, None]})
+        check("run_python_file", contains="args {}", path=str(script))
+        check("run_python_file", expect_error=True, contains="line 3", path=str(script), args={"boom": True})
     check("list_mods")
     check("find_assets", contains="ItemTable_Gear", path="/Game/Blueprints/Items", class_name="DataTable", limit=20)
     check("get_row", contains="row_count", asset_path="/Game/Blueprints/Items/ItemTable_Gear")

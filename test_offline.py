@@ -11,9 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+import types
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bpscan        # noqa: E402
@@ -1557,6 +1560,337 @@ class Closing(unittest.TestCase):
         self.assertIsNone(self.s.upload_in_progress([], now))
         self.log.unlink()
         self.assertIsNone(self.s.upload_in_progress([], now))
+
+
+class LauncherLink(unittest.TestCase):
+    """paths.py's reading of the Epic Games Launcher's manifests, with made-up ones."""
+
+    IDS = {"CatalogNamespace": "aaaa1111", "CatalogItemId": "bbbb2222", "AppName": "cccc3333"}
+
+    def setUp(self):
+        import paths
+        self.p = paths
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+        self.folder.mkdir(parents=True)
+        for name, value in {"PROGRAMDATA": tmp.name, "ABF_EDITOR_ROOT": "", "ProgramFiles": tmp.name, "ProgramW6432": tmp.name}.items():
+            patch = mock.patch.dict(os.environ, {name: value})
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def install(self, folder, item, **fields):
+        """An editor in its own folder, and the launcher's manifest about it."""
+        where = self.root / folder
+        exe = where / self.p.EDITOR_EXE_REL
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"")
+        manifest = dict({"DisplayName": self.p.EDITOR_DISPLAY_NAME, "InstallLocation": str(where), "AppVersionString": "1.6.0.1"}, **self.IDS)
+        manifest.update(fields)
+        (self.folder / item).write_text(json.dumps({k: v for k, v in manifest.items() if v is not None}), encoding="utf-8-sig")
+        return where
+
+    def test_the_link_is_made_of_the_manifests_ids(self):
+        where = self.install("Editor", "b.item")
+        (self.folder / "a.item").write_text("not json", encoding="utf-8")
+        (self.folder / "c.item").write_text(json.dumps(dict(self.IDS, DisplayName="Some game", InstallLocation=str(where))), encoding="utf-8")
+        self.assertEqual(self.p.launch_uri(where), "com.epicgames.launcher://apps/aaaa1111%3Abbbb2222%3Acccc3333?action=launch&silent=true")
+        self.assertEqual(self.p.launch_uri(str(where) + os.sep), self.p.launch_uri(where))
+        self.assertEqual(self.p.find_editor_root(explain=True), (where, "Epic Games Launcher manifest"))
+        self.assertEqual(self.p.editor_version(), "1.6.0.1")
+
+    def test_an_install_the_launcher_does_not_know_has_no_link(self):
+        self.install("Editor", "a.item")
+        copy = self.root / "Copy"
+        copy.mkdir()
+        self.assertIsNone(self.p.launch_uri(copy))
+        self.assertIsNone(self.p.launch_uri(self.root / "gone"))
+
+    def test_of_two_installs_the_one_in_use_is_linked(self):
+        self.install("One", "a.item")
+        two = self.install("Two", "b.item", AppName="dddd4444")
+        self.assertIn("dddd4444", self.p.launch_uri(two))
+
+    def test_a_manifest_without_an_id_gives_no_link(self):
+        for n, missing in enumerate(self.IDS):
+            where = self.install(f"Editor{n}", f"{n}.item", **{missing: None})
+            self.assertIsNone(self.p.launch_uri(where), missing)
+
+    def test_no_manifests_at_all(self):
+        with mock.patch.dict(os.environ, {"PROGRAMDATA": str(self.root / "nothing")}):
+            self.assertEqual(self.p.epic_manifests(), [])
+            self.assertIsNone(self.p.launch_uri(self.root))
+            self.assertIsNone(self.p.editor_version())
+
+    def test_the_launcher_program_comes_from_its_link_handler(self):
+        import winreg
+        exe = self.root / "Program Files (x86)" / "EpicGamesLauncher.exe"
+        exe.parent.mkdir()
+        exe.write_bytes(b"")
+        for command, expected in ((f'"{exe}" %1', exe), (f"{exe} %1", exe), (f'"{exe}2.exe" %1', None), ("", None)):
+            with mock.patch.object(winreg, "QueryValue", return_value=command):
+                self.assertEqual(self.p.launcher_exe(), expected, command)
+        with mock.patch.object(winreg, "QueryValue", side_effect=FileNotFoundError()):
+            self.assertIsNone(self.p.launcher_exe())
+
+
+class Starting(unittest.TestCase):
+    """launch_editor, restart_editor and open_mod against a fake editor: which windows it has at which second after its start.
+    None is no process at all. Clicking or typing anywhere fails the test."""
+
+    LINK = "com.epicgames.launcher://apps/a%3Ab%3Ac?action=launch&silent=true"
+    SPLASH, SIGN_IN, PICKER = ["Unreal Editor - AbioticFactor"], ["Logging In"], ["Abiotic Factor Mod Browser"]
+    GOOD = [(0, None), (8, SPLASH), (16, SIGN_IN), (16.4, PICKER)]
+    STUCK = [(0, None), (1, SPLASH), (9, SIGN_IN)]
+
+    def setUp(self):
+        import server
+        import wininput
+        self.s, self.clock, self.links, self.exes, self.began = server, FastClock(), [], [], None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        exe = Path(tmp.name) / "Editor.exe"
+        exe.write_bytes(b"")
+        self.mod = Path(tmp.name) / "MyMod.abfmod"
+        self.mod.write_text("{}", encoding="utf-8")
+
+        def input_sent(*args, **kwargs):
+            raise AssertionError(f"input sent to the editor: {args}")
+
+        def start(log, what):
+            log.append(what)
+            self.began = self.clock.time()
+
+        for owner, name, fake in (
+                (server, "time", self.clock), (server, "HERE", Path(tmp.name)), (server, "EDITOR_EXE", exe), (server, "EDITOR_ROOT", exe.parent),
+                (server, "log_file", lambda name=None: Path(tmp.name) / "none.log"), (server, "bridge_alive", lambda: False),
+                (server, "REMOTE", types.SimpleNamespace(find_node=lambda wait=0: ({"node_id": "1"} if self.showing() else None, []))),
+                (server, "run_json", self.ask), (server, "subprocess", types.SimpleNamespace(Popen=lambda cmd, **k: start(self.exes, cmd))),
+                (os, "startfile", lambda link: start(self.links, link)),
+                (server.paths, "launch_uri", lambda root: self.LINK), (server.paths, "launcher_exe", lambda: exe),
+                (wininput, "editor_windows", self.windows), (wininput, "editor_pids", lambda: [] if self.showing() is None else [1]),
+                (wininput, "click", input_sent), (wininput, "keys", input_sent), (wininput, "type_text", input_sent), (wininput, "close_window", input_sent)):
+            patch = mock.patch.object(owner, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def showing(self):
+        if self.began is None:
+            return None
+        return [titles for at, titles in self.timeline if at <= self.clock.time() - self.began][-1]
+
+    def windows(self, popups=False):
+        return [{"hwnd": i, "title": t, "pid": 1, "rect": [0, 0, 1200, 860], "minimized": False} for i, t in enumerate(self.showing() or [])]
+
+    def ask(self, *args, **kwargs):
+        if not self.showing():
+            raise self.s.RemoteError("no editor answered")
+        return {"open_mods": [], "play_settings_text": None}
+
+    def launch(self, timeline, **args):
+        self.timeline, before = timeline, self.clock.time()
+        text, error = self.s.t_launch_editor(args)
+        return text, error, self.clock.time() - before
+
+    def test_it_starts_through_the_launcher(self):
+        text, error, seconds = self.launch(self.GOOD)
+        self.assertEqual((error, self.links, self.exes), (False, [self.LINK], []), text)
+        self.assertIn("through the Epic Games Launcher and reachable. Windows: Abiotic Factor Mod Browser", text)
+        self.assertLess(seconds, 20)
+
+    def test_a_sign_in_window_that_closes_by_itself_is_waited_for(self):
+        text, error, _ = self.launch([(0, None), (8, self.SPLASH), (16, self.SIGN_IN), (20, self.PICKER)])
+        self.assertFalse(error, text)
+        self.assertIn("Mod Browser", text)
+
+    def test_a_sign_in_window_that_stays_is_reported_long_before_the_timeout(self):
+        text, error, seconds = self.launch(self.STUCK, wait_seconds=300)
+        self.assertTrue(error)
+        self.assertIn("waiting at its 'Logging In' window", text)
+        self.assertIn("Signing in is for the user to do", text)
+        self.assertIn("check that the launcher itself is signed in", text)
+        self.assertLess(seconds, 9 + self.s.SIGN_IN_WAIT + 3)
+
+    def test_the_exe_is_the_way_without_a_launcher_or_a_manifest(self):
+        def refused(link):
+            raise OSError("no association")
+
+        for owner, name, fake, why in ((self.s.paths, "launch_uri", lambda root: None, "install manifests"),
+                                       (self.s.paths, "launcher_exe", lambda: None, "isn't installed"),
+                                       (os, "startfile", refused, "no association")):
+            self.exes.clear()
+            self.began = None
+            with mock.patch.object(owner, name, fake):
+                text, error, _ = self.launch([(0, self.SPLASH), (8, self.PICKER)])
+                self.assertEqual((error, self.links, self.exes), (False, [], [[str(self.s.EDITOR_EXE)]]), text)
+                self.assertIn("directly, not through the Epic Games Launcher", text)
+                self.assertIn(why, text)
+                self.began = None
+                text, error, _ = self.launch(self.STUCK)
+                self.assertTrue(error)
+                self.assertIn("'Login with Epic Games Store' does nothing", text)
+
+    def test_the_splash_screen_is_not_a_started_editor(self):
+        text, error, _ = self.launch([(0, self.SPLASH)], wait_seconds=60)
+        self.assertTrue(error)
+        self.assertIn("not ready after 60 s", text)
+        self.assertIn("Unreal Editor - AbioticFactor", text)
+
+    def test_no_second_start_when_the_launcher_brings_nothing_up(self):
+        text, error, _ = self.launch([(0, None)], wait_seconds=60)
+        self.assertEqual((error, self.links, self.exes), (True, [self.LINK], []))
+        self.assertIn("no editor process appeared in 60 s", text)
+        self.assertIn("look at the launcher", text)
+
+    def test_an_editor_that_closes_again_is_not_waited_for(self):
+        text, error, seconds = self.launch([(0, None), (1, self.SPLASH), (9, self.SIGN_IN), (15, None)])
+        self.assertTrue(error)
+        self.assertIn("closed again", text)
+        self.assertLess(seconds, 20)
+
+    def test_a_running_editor_is_not_started_again(self):
+        self.timeline, self.began = [(0, self.PICKER)], self.clock.time()
+        self.assertEqual(self.s.t_launch_editor({}), "Already running: Abiotic Factor Mod Browser")
+        for timeline, stays in (([(0, self.SIGN_IN)], True), ([(0, self.SIGN_IN), (3, self.PICKER)], False),
+                                ([(0, []), (4, self.SPLASH), (9, self.PICKER)], False)):       # just starting: a process, no window yet
+            self.began = self.clock.time()
+            text, error, _ = self.launch(timeline)
+            self.assertEqual(error, stays, text)
+            self.assertIn("restart_editor closes it" if stays else "reachable", text)
+        self.assertEqual((self.links, self.exes), ([], []))
+
+    def test_restart_goes_on_to_the_mod_only_past_the_sign_in(self):
+        opened = []
+        with mock.patch.object(self.s, "close_editor", lambda wait, force: {"closed": True}), \
+                mock.patch.object(self.s, "t_open_mod", lambda args: opened.append(args["mod_file"]) or "Opened /MyMod"):
+            self.timeline = self.STUCK
+            text, error = self.s.t_restart_editor({"mod_file": "MyMod.abfmod"})
+            self.assertTrue(error)
+            self.assertIn("'Logging In' window", json.loads(text)["launch"])
+            self.assertEqual(opened, [])
+            self.timeline, self.began = self.GOOD, None
+            text, error = self.s.t_restart_editor({"mod_file": "MyMod.abfmod"})
+            self.assertEqual((error, json.loads(text)["open"], opened), (False, "Opened /MyMod", ["MyMod.abfmod"]))
+        self.assertEqual(self.links, [self.LINK] * 2)
+
+    def test_open_mod_waits_for_the_picker(self):
+        clicks = []
+
+        def browse(win, *args, **kwargs):
+            clicks.append(win["title"])
+            raise self.s.wininput.WinError("far enough")
+
+        self.timeline, self.began = [(0, self.SPLASH), (8, self.SIGN_IN), (12, self.PICKER)], self.clock.time()
+        with mock.patch.object(self.s.wininput, "click", browse), self.assertRaises(self.s.wininput.WinError):
+            self.s.t_open_mod({"mod_file": str(self.mod)})
+        self.assertEqual(clicks, self.PICKER)
+
+    def test_open_mod_says_what_is_in_the_way(self):
+        for timeline, words in (([(0, self.SIGN_IN)], "waiting at its 'Logging In' window"), ([(0, None)], "is not running"),
+                                ([(0, ["AbioticFactor [Test] - Unreal Editor"])], "another mod is loaded")):
+            self.timeline, self.began = timeline, self.clock.time()
+            text, error = self.s.t_open_mod({"mod_file": str(self.mod)})
+            self.assertTrue(error)
+            self.assertIn(words, text)
+
+    def test_status_names_the_sign_in_window(self):
+        self.timeline, self.began = [(0, self.SIGN_IN)], self.clock.time()
+        self.assertIn("at its 'Logging In' window", json.loads(self.s.t_editor_status({}))["hint"])
+        self.timeline = [(0, self.PICKER)]
+        self.assertIn("use open_mod", json.loads(self.s.t_editor_status({}))["hint"])
+
+
+class ScriptFiles(unittest.TestCase):
+    """run_python_file: a script gets its arguments whichever way it reaches the editor."""
+
+    ARGS = {"only": ["tex", "mi"], "text": "it's \"15\xb0\" \\ \U0001f600\n", "n": 2.5, "on": True, "none": None}
+
+    def setUp(self):
+        import server
+        self.s = server
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.script = Path(tmp.name) / "it's a caf\xe9 script.py"
+        self.script.write_text("import os\nSEEN.append((__name__, os.path.basename(__file__), ARGS))\nif ARGS.get('boom'):\n    raise ValueError('expected')\n",
+                               encoding="utf-8")
+        self.sent, self.bridged = [], []
+        for owner, name, fake in ((server, "REMOTE", types.SimpleNamespace(run=self.remote)), (server, "bridge_run", self.bridge)):
+            patch = mock.patch.object(owner, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def remote(self, command, exec_mode, timeout):
+        self.sent.append((command, exec_mode))
+        return {"success": True, "result": None, "output": "", "transport": "remote-execution"}
+
+    def bridge(self, payload, timeout):
+        self.bridged.append(payload)
+        return {"success": True, "result": None, "output": "", "transport": "file-bridge"}
+
+    def run_sent(self):
+        """Run what was sent as the editor would, in its console's namespace."""
+        console = {"__name__": "__main__", "SEEN": [], "ARGS": "left over from an earlier run"}
+        exec(self.sent[-1][0], console)
+        return console
+
+    def test_arguments_go_through_remote_execution(self):
+        text, error = self.s.t_run_python_file({"path": str(self.script), "args": self.ARGS})
+        self.assertIn("via remote-execution", text)
+        self.assertEqual((error, self.bridged, self.sent[0][1]), (False, [], "ExecuteFile"))
+        console = self.run_sent()
+        self.assertEqual(console["SEEN"], [("__main__", self.script.name, self.ARGS)])
+        self.assertEqual(console["ARGS"], "left over from an earlier run")          # the script ran in a namespace of its own
+        self.assertNotIn("__file__", console)
+
+    def test_without_arguments_they_are_empty(self):
+        self.s.t_run_python_file({"path": str(self.script)})
+        self.assertEqual(self.run_sent()["SEEN"], [("__main__", self.script.name, {})])
+
+    def test_an_error_names_the_script_and_its_line(self):
+        self.s.t_run_python_file({"path": str(self.script), "args": {"boom": 1}})
+        try:
+            self.run_sent()
+            self.fail("the script's error got lost")
+        except ValueError as e:
+            last = traceback.extract_tb(e.__traceback__)[-1]
+        self.assertEqual((last.filename, last.lineno), (str(self.script.resolve()), 4))
+
+    def test_the_bridge_is_still_the_fallback(self):
+        def unreachable(*args):
+            raise self.s.NotSent("a dialog is open")
+
+        self.s.REMOTE.run = unreachable
+        self.assertIn("via file-bridge", self.s.t_run_python_file({"path": str(self.script), "args": self.ARGS})[0])
+        self.assertEqual(self.bridged, [{"mode": "exec", "args": self.ARGS, "script": str(self.script.resolve())}])
+
+    def test_the_bridge_alone_when_it_is_asked_for(self):
+        with mock.patch.dict(os.environ, {"ABF_MCP_TRANSPORT": "bridge"}):
+            self.s.t_run_python_file({"path": str(self.script), "args": self.ARGS})
+        self.assertEqual((self.sent, len(self.bridged)), ([], 1))
+
+
+class PrivateCopies(unittest.TestCase):
+    """A packaged app (the Claude desktop app) shows the programs it starts its own copy of folders they made in AppData."""
+
+    SEEN = "C:\\Users\\me\\AppData\\Local\\abf-mod-editor-mcp\\bridge\\heartbeat.json"
+    REAL = "C:\\Users\\me\\AppData\\Local\\Packages\\Some.App_x1\\LocalCache\\Local\\abf-mod-editor-mcp\\bridge\\heartbeat.json"
+
+    def test_a_private_copy_is_told_from_the_real_folder(self):
+        import paths
+        for real, seen, expected in ((self.REAL, self.SEEN, Path(self.REAL)), (self.SEEN, self.SEEN, None), (self.REAL, self.REAL, None),
+                                     ("D:\\Profiles\\me\\AppData\\Local\\abf-mod-editor-mcp\\bridge\\heartbeat.json", self.SEEN, None)):
+            with mock.patch("os.path.realpath", lambda path: real):
+                self.assertEqual(paths.private_copy(seen), expected)
+
+    def test_a_bridge_that_cannot_be_seen_says_why(self):
+        import server
+        for copy, words in ((None, ["file bridge is not running"]), (Path(self.REAL), ["Some.App_x1", "can't be seen from here"])):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "BRIDGE", Path(d)), \
+                    mock.patch.object(server.paths, "private_copy", lambda path: copy), self.assertRaises(server.NotSent) as raised:
+                server.bridge_run({}, 1)
+            for part in words:
+                self.assertIn(part, str(raised.exception))
 
 
 def blueprint_export(graphs):

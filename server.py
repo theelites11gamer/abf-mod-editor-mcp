@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -37,7 +38,7 @@ import graphbuild  # noqa: E402
 import paths     # noqa: E402
 
 SERVER_NAME = "abiotic-mod-editor"
-SERVER_VERSION = "2.7.2"
+SERVER_VERSION = "2.7.3"
 
 EDITOR_ROOT = paths.find_editor_root()          # None when no Mod Editor install was found
 EDITOR_EXE = paths.editor_exe(EDITOR_ROOT)
@@ -258,9 +259,18 @@ def bridge_alive():
         return False
 
 
+def bridge_down():
+    """Why there is no live file bridge to use, for messages."""
+    mine = paths.private_copy(BRIDGE / "heartbeat.json")
+    if mine is None:
+        return "file bridge is not running"
+    return (f"no live file bridge in {mine.parent}, a private copy of the bridge folder that Windows gives this server because a packaged app "
+            "started it; an editor started outside that app, as the Epic Games Launcher does, uses the real folder, so its bridge can't be seen from here")
+
+
 def bridge_run(payload, timeout):
     if not bridge_alive():
-        raise NotSent("file bridge is not running")
+        raise NotSent(bridge_down())
     rid = str(uuid.uuid4())
     payload = dict(payload, id=rid)
     tmp = BRIDGE / "request.tmp"
@@ -285,6 +295,19 @@ def bridge_run(payload, timeout):
 REMOTE = RemoteExecution()
 
 
+def script_code(script, script_args=None):
+    """Python that runs a script file in the editor the way its own file mode does (in a copy of the console's globals, with
+    __file__ set), and with its arguments in ARGS. File mode itself only takes command-line words, not a dict."""
+    given = json.dumps({"path": str(script), "args": script_args or {}})
+    return (
+        "import json\n"
+        f"_abf_args = json.loads({json.dumps(given)})\n"
+        "with open(_abf_args['path'], 'rb') as _abf_file:\n"
+        "    _abf_code = compile(_abf_file.read(), _abf_args['path'], 'exec')\n"
+        "exec(_abf_code, dict(globals(), __file__=_abf_args['path'], ARGS=_abf_args['args']))\n"
+    )
+
+
 def execute(code=None, mode="exec", timeout=120.0, script=None, script_args=None, remote_only=False):
     """Run Python in the editor via remote execution, falling back to the file bridge.
 
@@ -292,15 +315,10 @@ def execute(code=None, mode="exec", timeout=120.0, script=None, script_args=None
     running behind the dialog, and deleting an asset there has crashed the editor.
     """
     reasons = []
-    if script is None:
-        remote_cmd, remote_mode = code, ("EvaluateStatement" if mode == "eval" else "ExecuteFile")
-    else:
-        remote_cmd = '"' + str(script).replace("\\", "/") + '"'
-        remote_mode = "ExecuteFile"
-    # Script arguments are a dict for the bridge (ARGS); remote execution has only sys.argv, so use the bridge.
-    if not script_args and os.environ.get("ABF_MCP_TRANSPORT") != "bridge":
+    if os.environ.get("ABF_MCP_TRANSPORT") != "bridge":
         try:
-            return REMOTE.run(remote_cmd, remote_mode, timeout)
+            return REMOTE.run(code if script is None else script_code(script, script_args),
+                              "EvaluateStatement" if mode == "eval" else "ExecuteFile", timeout)
         except NotSent as e:
             reasons.append(f"remote execution: {e}")
             if remote_only:
@@ -1535,14 +1553,17 @@ def version_mismatch(editor_version, lists):
 
 def t_editor_status(args):
     node, nodes = REMOTE.find_node(wait=float(args.get("wait_seconds", 2)))
+    wins = wininput.editor_windows()
     report = {"remote_execution": node is not None, "file_bridge": bridge_alive(),
-              "windows": [w["title"] for w in wininput.editor_windows()],
+              "windows": [w["title"] for w in wins],
               "hook_installed": paths.hook_installed(),
               "editor_install": str(EDITOR_ROOT) if EDITOR_ROOT else None,
               "editor_version": paths.editor_version()}
     note = version_mismatch(report["editor_version"], lists_version())
     if note:
         report["version_note"] = note
+    if node is not None and not report["file_bridge"]:
+        report["file_bridge_note"] = bridge_down() + ". Only the fallback for when a dialog blocks remote execution is missing."
     if report["windows"] or editor_process_running():
         report["memory"] = editor_memory()
         busy = upload_in_progress()
@@ -1569,30 +1590,108 @@ def t_editor_status(args):
         report["hint"] = "Editor is open but the startup hook isn't installed: run install.py, then restart the editor."
     else:
         report["hint"] = "Editor is open but not reachable: close any modal dialog, or restart it if the hook was installed after it started."
+    if at_sign_in(wins):
+        report["hint"] = (f"The editor is at its '{SIGN_IN}' window; the Mod Browser opens after that. launch_editor waits for it to sign in by itself, "
+                          "and says what to do when it doesn't.")
     return json.dumps(report, indent=2, default=str)
 
 
-def t_launch_editor(args):
-    wins = wininput.editor_windows()
-    if wins:
-        return "Already running: " + ", ".join(w["title"] for w in wins)
-    if EDITOR_EXE is None or not EDITOR_EXE.is_file():
-        return NOT_FOUND, True
-    waited = time.time()
-    while wininput.editor_pids() and time.time() - waited < 90:   # no windows but a process: it is still exiting (or still starting)
+# ---- starting the editor ------------------------------------------------------------
+# The editor signs in to mod.io before it opens the Mod Browser. The Epic Games Launcher starts it with a sign-in code, and
+# its "Logging In" window then closes by itself: within half a second, or in 4 s when the sign-in mod.io had saved was no
+# longer good (seen on 1.6.0). Started directly it has no code, and with a sign-in that is no longer good it stays in that
+# window until someone signs in by hand.
+
+SIGN_IN = "Logging In"          # the sign-in window's title
+SIGN_IN_WAIT = 20.0             # seconds it may be open before it is taken to be waiting for the user
+SPLASH = "Unreal Editor - "     # how the splash screen's title starts; the main window's ends in "- Unreal Editor"
+
+
+def started_windows(wins):
+    """The windows that mean the editor is past its start: any but the splash screen and the sign-in window."""
+    return [w for w in wins if w["title"].strip() != SIGN_IN and not w["title"].startswith(SPLASH)]
+
+
+def at_sign_in(wins):
+    """Whether the sign-in window is up, with nothing after it yet."""
+    return any(w["title"].strip() == SIGN_IN for w in wins) and not started_windows(wins)
+
+
+def start_editor():
+    """Start the editor, through the Epic Games Launcher when it can be. Returns (whether it was, how in words)."""
+    uri = paths.launch_uri(EDITOR_ROOT)
+    if uri is None:
+        why = "none of its install manifests is about this editor"
+    elif paths.launcher_exe() is None:
+        why = "it isn't installed"
+    else:
+        try:
+            os.startfile(uri)
+            return True, "through the Epic Games Launcher"
+        except OSError as e:
+            why = f"Windows couldn't open its link: {e}"
+    subprocess.Popen([str(EDITOR_EXE)], cwd=str(EDITOR_EXE.parent), creationflags=0x00000008 | 0x00000200)  # DETACHED, NEW_GROUP
+    return False, f"directly, not through the Epic Games Launcher ({why})"
+
+
+def sign_in_text(started=None):
+    """A tool's answer when the editor stays at its sign-in window. started: what start_editor returned, if this server started it."""
+    text = (f"The editor is waiting at its '{SIGN_IN}' window: it did not sign in by itself, and the Mod Browser only opens after that. "
+            "Signing in is for the user to do; this server clicks and types nothing there. ")
+    if started and not started[0]:
+        text += (f"It was started {started[1]}, so it has no Epic sign-in, and 'Login with Epic Games Store' does nothing. Ask the user to use "
+                 "'Login with Mod.io' there, or to press Cancel (that quits the editor) and start the Mod Editor from the Epic Games Launcher.")
+    elif started:
+        text += ("It was started through the Epic Games Launcher, which normally signs it in: ask the user to sign in there, and to check that "
+                 "the launcher itself is signed in. Cancel quits the editor.")
+    else:
+        text += ("If it was started any other way than by the Epic Games Launcher, 'Login with Epic Games Store' does nothing there: "
+                 "restart_editor closes it and starts it through the launcher, which normally signs it in. Otherwise ask the user to sign in there.")
+    return text + " When the Mod Browser shows, go on with open_mod."
+
+
+def wait_until_started(wait, started=None):
+    """Wait until the editor shows its Mod Browser (or an open mod) and answers; (text, is_error) for the tool. Stops early when
+    it stays at its sign-in window, or when its process ends again. started: what start_editor returned, if this server started it."""
+    how = " " + started[1] if started else ""
+    began, signing_in, seen = time.time(), None, False
+    while time.time() - began < wait:
         time.sleep(1.0)
+        wins = wininput.editor_windows()
+        if started_windows(wins) and (bridge_alive() or REMOTE.find_node(wait=0.5)[0]):
+            return f"Editor started{how} and reachable. Windows: " + ", ".join(w["title"] for w in wins), False
+        signing_in = (signing_in or time.time()) if at_sign_in(wins) else None
+        if signing_in and time.time() - signing_in >= SIGN_IN_WAIT:
+            return sign_in_text(started), True
+        running = bool(wins) or editor_process_running()
+        if seen and not running:
+            return f"The editor was started{how} but closed again before it was ready. Cancel in its '{SIGN_IN}' window does that; else see read_editor_log.", True
+        seen = seen or running
+    if not seen:
+        return (f"The editor was started{how}, but no editor process appeared in {wait:.0f} s."
+                + (" Ask the user to look at the launcher: it may be signed out, updating, or asking something. The editor can still come up, so "
+                   "check editor_status before starting it again." if started and started[0] else "")), True
+    return (f"The editor is running but not ready after {wait:.0f} s; windows: {[w['title'] for w in wininput.editor_windows()]}. It may still be "
+            "loading, a dialog may be open, or the startup hook isn't installed (run install.py, then restart the editor)."), True
+
+
+def t_launch_editor(args):
+    wait = float(args.get("wait_seconds", 180))
+    wins = wininput.editor_windows()
+    if started_windows(wins):
+        return "Already running: " + ", ".join(w["title"] for w in wins)
+    waited = time.time()
+    while not wins and wininput.editor_pids() and time.time() - waited < 90:   # a process with no window: still exiting, or just starting
+        time.sleep(1.0)
+        wins = wininput.editor_windows()
+    if wins:
+        return wait_until_started(wait)             # already starting, or at its sign-in window: no second one
     if wininput.editor_pids():
         return ("An editor process is running with no window (exiting, or still starting): not launching a second one. "
                 "Wait, or end it, then try again."), True
-    import subprocess
-    cmd = [str(EDITOR_EXE)]
-    subprocess.Popen(cmd,cwd=str(EDITOR_EXE.parent), creationflags=0x00000008 | 0x00000200)  # DETACHED, NEW_GROUP
-    deadline = time.time() + float(args.get("wait_seconds", 180))
-    while time.time() < deadline:
-        time.sleep(2)
-        if (bridge_alive() or REMOTE.find_node(wait=0.5)[0]) and wininput.editor_windows():
-            return "Editor started and reachable. Windows: " + ", ".join(w["title"] for w in wininput.editor_windows())
-    return "Editor started but not reachable yet (still loading, or the startup hook is not installed).", True
+    if EDITOR_EXE is None or not EDITOR_EXE.is_file():
+        return NOT_FOUND, True
+    return wait_until_started(wait, start_editor())
 
 
 def editor_process_running():
@@ -1687,10 +1786,16 @@ def t_open_mod(args):
             return f"{root} is already open."
     except RemoteError:
         pass
-    picker = [w for w in wininput.editor_windows() if "Mod Browser" in w["title"]]
+    wins = wininput.editor_windows()
+    if not started_windows(wins) and (wins or editor_process_running()):       # still starting: the picker comes after the sign-in
+        text, failed = wait_until_started(float(args.get("wait_seconds", 240)))
+        if failed:
+            return text, True
+        wins = wininput.editor_windows()
+    picker = [w for w in wins if "Mod Browser" in w["title"]]
     if not picker:
         return ("The Mod Browser picker isn't open (another mod is loaded). Save your work, close the editor, "
-                "then launch_editor and open_mod again."), True
+                "then launch_editor and open_mod again." if wins else "The Mod Editor is not running: use launch_editor first."), True
     win = picker[0]
     l, t, r, b = win["rect"]
     wininput.click(win, (r - l) - 228, (b - t) - 30)               # "Browse..." (anchored bottom-right)
@@ -3132,7 +3237,9 @@ TOOLS = [
      "server drove the editor last and how long ago: another chat may be at work in it).",
      S(wait_seconds=NUM), []),
     ("launch_editor", t_launch_editor,
-     "Start the Mod Editor and wait until it is reachable. It opens on the Mod Browser picker; then use open_mod.",
+     "Start the Mod Editor and wait until its Mod Browser picker is open and it is reachable; then use open_mod. It is started through the Epic "
+     "Games Launcher, which signs it in; without the launcher its exe is started directly. If it stays at its 'Logging In' window this says so "
+     "after 20 s: only the user can sign in there.",
      S(wait_seconds=NUM), []),
     ("close_editor", t_close_editor,
      "Close the Mod Editor the way its title bar's X does, after checking nothing is unsaved (unsaved packages are an error: save or discard first), "
@@ -3142,7 +3249,8 @@ TOOLS = [
      S(wait_seconds=NUM, force=BOOL), []),
     ("restart_editor", t_restart_editor,
      "close_editor, then launch_editor, then open_mod(mod_file) when given: the way to switch to another mod, or to test that rows and Blueprints really "
-     "saved to disk (a fresh editor reads only what's on disk). Refuses what close_editor refuses; force as there.",
+     "saved to disk (a fresh editor reads only what's on disk). Refuses what close_editor refuses; force as there. Stops, and says so, at a "
+     "'Logging In' window that stays open.",
      S(mod_file=STR, wait_seconds=NUM, launch_seconds=NUM, open_seconds=NUM, force=BOOL), []),
     ("open_mod", t_open_mod,
      "Open a mod project (.abfmod file or its folder) from the Mod Browser picker via Browse... "
@@ -3157,7 +3265,7 @@ TOOLS = [
      "Evaluate one Python expression in the Mod Editor and return its repr.",
      S(expression=STR, timeout_seconds=NUM), ["expression"]),
     ("run_python_file", t_run_python_file,
-     "Run a .py file inside the Mod Editor. `args` (an object) is available in the script as the ARGS dict.",
+     "Run a .py file inside the Mod Editor. `args` (an object) is available in the script as the ARGS dict, which is empty without args.",
      S(path=STR, args=OBJ, timeout_seconds=NUM), ["path"]),
     ("list_mods", t_list_mods,
      "Mods open in the editor: content root, project folder on disk, prefix, local_only, load_after, asset count (and assets with classes).",
