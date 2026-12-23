@@ -1598,7 +1598,7 @@ def t_editor_status(args):
 
 # ---- starting the editor ------------------------------------------------------------
 # The editor signs in to mod.io before it opens the Mod Browser. The Epic Games Launcher starts it with a sign-in code, and
-# its "Logging In" window then closes by itself: within half a second, or in 4 s when the sign-in mod.io had saved was no
+# its "Logging In" window then closes by itself: within 2 s, as fast as mod.io answers, or in 4 when the saved sign-in was no
 # longer good (seen on 1.6.0). Started directly it has no code, and with a sign-in that is no longer good it stays in that
 # window until someone signs in by hand.
 
